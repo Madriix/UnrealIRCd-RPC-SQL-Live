@@ -1,156 +1,164 @@
 const config = require('./../../config');
 const mysql = require('mysql2/promise');
 const EventEmitter = require('events');
+const Logger = require('./../logger/Logger');
+const logger = new Logger();
+
+/*
+ * Pool MySQL/MariaDB + surveillance de la disponibilité.
+ *
+ * - Le pool se reconnecte tout seul ; un ping régulier détecte les coupures
+ *   et émet 'down' / 'up' sur db.events.
+ * - Au démarrage, si MySQL n'est pas joignable, on réessaie indéfiniment
+ *   (waitOnline() se résout dès que la base répond).
+ * - withTransaction() garantit que toutes les requêtes d'une transaction
+ *   passent par la MÊME connexion (indispensable avec un pool).
+ */
 
 const dbEvents = new EventEmitter();
 
-let mysqlOnline = true;
-let pool = null;
-let pingInterval = null;
+const FATAL_CODES = new Set([
+    'ECONNREFUSED',
+    'PROTOCOL_CONNECTION_LOST',
+    'ETIMEDOUT',
+    'EHOSTUNREACH',
+    'ENOTFOUND',
+    'ECONNRESET',
+    'ER_SERVER_SHUTDOWN'
+]);
 
-const dbConfig = {
+const pool = mysql.createPool({
     host: config.mysql.host,
+    port: config.mysql.port || 3306,
     user: config.mysql.user,
     password: config.mysql.password,
     database: config.mysql.database,
     waitForConnections: true,
     connectionLimit: 10,
     queueLimit: 0,
-    namedPlaceholders: true,
     connectTimeout: 10000,
     enableKeepAlive: true,
-    keepAliveInitialDelay: 0
-};
+    keepAliveInitialDelay: 0,
+    charset: 'utf8mb4'
+});
 
-async function createPool() {
-    try {
-        console.log(`Tentative de connexion MySQL à ${dbConfig.host}:3306...`);
+let online = false;
+let everOnline = false;
+let pingTimer = null;
 
-        pool = mysql.createPool(dbConfig);
-
-        // Tester la connexion immédiatement
-        const connection = await pool.getConnection();
-        console.log('✅ Connexion MySQL établie avec succès');
-        await connection.ping();
-        connection.release();
-
-        mysqlOnline = true;
+function setOnline(value, err) {
+    if (value === online) return;
+    online = value;
+    if (value) {
+        logger.info(everOnline ? 'MySQL reconnecté' : '✅ Connexion MySQL établie');
+        everOnline = true;
         dbEvents.emit('up');
-
-        pool.on('error', (err) => {
-            console.error('Erreur MySQL pool:', err.message);
-            handleMysqlError(err);
-        });
-
-        startPing();
-
-    } catch (err) {
-        console.error('Échec de connexion MySQL:', err.message);
-        mysqlOnline = false;
-        dbEvents.emit('down', err);
+    } else {
+        logger.error(`MySQL indisponible : ${err ? err.message : 'inconnu'}`);
+        dbEvents.emit('down', err || new Error('MySQL indisponible'));
     }
 }
 
-async function execute(sql, values) {
-    if (!mysqlOnline || !pool) {
-        throw new Error('MySQL non disponible');
-    }
-
+async function check() {
+    let connection;
     try {
-        return await pool.execute(sql, values);
+        connection = await pool.getConnection();
+        await connection.ping();
+        setOnline(true);
     } catch (err) {
-        console.error('Erreur execute:', err.message);
-        handleMysqlError(err);
-        throw err;
-    }
-}
-
-async function query(sql, values) {
-    if (!mysqlOnline || !pool) {
-        throw new Error('MySQL non disponible');
-    }
-
-    try {
-        return await pool.query(sql, values);
-    } catch (err) {
-        console.error('Erreur execute:', err.message);
-        handleMysqlError(err);
-        throw err;
-    }
-}
-
-function handleMysqlError(err) {
-    const fatalCodes = [
-        'ECONNREFUSED',
-        'PROTOCOL_CONNECTION_LOST',
-        'ETIMEDOUT',
-        'EHOSTUNREACH',
-        'ENOTFOUND'
-    ];
-
-    if (fatalCodes.includes(err.code)) {
-        console.error(`Erreur fatale MySQL (${err.code}):`, err.message);
-
-        if (mysqlOnline) {
-            mysqlOnline = false;
-            dbEvents.emit('down', err);
-
-            // Détruire le pool existant
-            /*if (pool) {
-                try {
-                    pool.end();
-                } catch (_) { }
-                pool = null;
-            }*/
+        if (!everOnline && !online) {
+            logger.error(`Connexion MySQL à ${config.mysql.host}:${config.mysql.port || 3306} impossible (${err.message}), nouvelle tentative dans 10 s...`);
         }
+        setOnline(false, err);
+    } finally {
+        if (connection) connection.release();
     }
 }
 
 function startPing(intervalMs = 10000) {
-    if (pingInterval) clearInterval(pingInterval);
-
-    pingInterval = setInterval(async () => {
-        if (!pool) return;
-
-        try {
-            const connection = await pool.getConnection();
-            await connection.ping();
-            connection.release();
-
-            if (!mysqlOnline) {
-                mysqlOnline = true;
-                console.log('MySQL reconnecté');
-                dbEvents.emit('up');
-            }
-        } catch (err) {
-            if (mysqlOnline) {
-                console.error('Ping MySQL échoué:', err.message);
-                mysqlOnline = false;
-                dbEvents.emit('down', err);
-            }
-        }
-    }, intervalMs);
+    if (pingTimer) return;
+    check();
+    pingTimer = setInterval(check, intervalMs);
 }
 
 function stopPing() {
-    if (pingInterval) {
-        clearInterval(pingInterval);
-        pingInterval = null;
+    clearInterval(pingTimer);
+    pingTimer = null;
+}
+
+/** Se résout dès que MySQL répond. */
+function waitOnline() {
+    startPing();
+    if (online) return Promise.resolve();
+    return new Promise(resolve => dbEvents.once('up', resolve));
+}
+
+function handleMysqlError(err) {
+    if (err && FATAL_CODES.has(err.code)) {
+        setOnline(false, err);
     }
 }
 
-// Initialisation
-createPool();
+function assertOnline() {
+    if (!online) throw new Error('MySQL non disponible');
+}
+
+/** Requête préparée : pour du SQL au texte FIXE. */
+async function execute(sql, values) {
+    assertOnline();
+    try {
+        return await pool.execute(sql, values);
+    } catch (err) {
+        handleMysqlError(err);
+        throw err;
+    }
+}
+
+/** Requête classique : pour le SQL dynamique (insertions en lot, DDL...). */
+async function query(sql, values) {
+    assertOnline();
+    try {
+        return await pool.query(sql, values);
+    } catch (err) {
+        handleMysqlError(err);
+        throw err;
+    }
+}
+
+/**
+ * Exécute fn(connection) dans une transaction, sur une seule connexion.
+ * COMMIT si fn réussit, ROLLBACK sinon.
+ */
+async function withTransaction(fn) {
+    assertOnline();
+    let connection;
+    try {
+        connection = await pool.getConnection();
+        await connection.beginTransaction();
+        try {
+            const result = await fn(connection);
+            await connection.commit();
+            return result;
+        } catch (err) {
+            try { await connection.rollback(); } catch (_) { /* connexion perdue */ }
+            throw err;
+        }
+    } catch (err) {
+        handleMysqlError(err);
+        throw err;
+    } finally {
+        if (connection) connection.release();
+    }
+}
 
 module.exports = {
     execute,
     query,
-    isOnline: () => mysqlOnline,
+    withTransaction,
+    waitOnline,
+    isOnline: () => online,
     events: dbEvents,
     startPing,
     stopPing,
-    getConnection: async () => {
-        if (!mysqlOnline) throw new Error('MySQL non disponible');
-        return pool.getConnection();
-    }
+    pool
 };

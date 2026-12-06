@@ -2,51 +2,69 @@ const config = require('./../../config');
 const { UnrealIRCdRpc, unrealircdRpc } = require('unrealircd-rpc-node');
 const PQueue = require('p-queue').default;
 const db = require("./../sql/db");
-const top_countries = require('./../sql/top_countries');
 const UnrealIRCdChannels = require('./../sql/channels');
-const { createTables, truncate } = require('./../sql/tables');
+const { createTables, tableNames } = require('./../sql/tables');
 const Logger = require('./../logger/Logger');
 const logger = new Logger();
+
+const USER_COLUMNS = [
+    'id_user', 'name', 'username', 'realname', 'vhost', 'account', 'reputation',
+    'hostname', 'ip', 'country_code', 'asn', 'asname', 'connected_since',
+    'idle_since', 'idle', 'modes', 'channels', 'security_groups',
+    'away_reason', 'away_since'
+];
+
+/* Colonnes mises à jour lors des événements en direct (connect/join/part/kick) :
+ * les objets "client" des événements JSON sont moins détaillés que listUsers(4),
+ * le reste est rafraîchi par la synchro complète. */
+const LIVE_UPDATE_COLUMNS = ['name', 'channels', 'idle', 'country_code'];
+
+const BATCH_SIZE = 500;
+
+/** Date ISO du RPC → 'YYYY-MM-DD HH:MM:SS' (UTC), accepté par MySQL et MariaDB. */
+function toSqlDate(value, fallback = new Date()) {
+    const d = value ? new Date(value) : fallback;
+    const date = isNaN(d.getTime()) ? fallback : d;
+    return date.toISOString().slice(0, 19).replace('T', ' ');
+}
 
 class IrcEventHandler {
 
     constructor() {
         UnrealIRCdRpc.address = config.rpc.address;
         this.rpc = unrealircdRpc;
-        this.unrealircd_channels = new UnrealIRCdChannels();
+        this.channels = new UnrealIRCdChannels(this.rpc);
+        this.usersTable = tableNames().users;
         this.usersCount = 0;
-        this._users = new Map();
-        this.connection_was_down = false;
-        this.events = db.events;
         this.bot = null;
-        this.isRunning = true;
 
-        // File d'attente unique → pas de conflits DB
+        this.running = true;     // false pendant une coupure MySQL
+        this.wasDown = false;
+        this.syncTimer = null;
+        this.syncPending = false;
+
+        // File d'attente unique → les opérations SQL s'exécutent dans l'ordre des événements
         this.queue = new PQueue({ concurrency: 1 });
 
-        this.events.on('up', async () => {
-            if (this.connection_was_down) {
-                console.log('MySQL prêt, démarrage des services...');
-                this.reboot();
-            }
+        db.events.on('down', () => {
+            this.wasDown = true;
+            this.running = false;
+            this.queue.clear();
         });
 
-        this.events.on('down', (err) => {
-            console.error('MySQL down:', err.message);
-            this.connection_was_down = true;
-            this.isRunning = false;
+        db.events.on('up', () => {
+            if (!this.wasDown) return;
+            this.wasDown = false;
+            this.reboot().catch(err => logger.error(`Redémarrage après coupure MySQL impossible : ${err.message}`));
         });
-
     }
 
+    /** Après une coupure MySQL : on recrée ce qui manque et on resynchronise tout. */
     async reboot() {
-        this.connection_was_down = false;
-        await createTables();
-        await truncate();
-        this.queue.clear();
-        this._users.clear();
-        this.isRunning = true;
-        this.startInterval();
+        logger.info('MySQL prêt, reprise de la synchronisation...');
+        await createTables({ reset: false });
+        this.running = true;
+        this.startSync();
     }
 
     setBot(bot) {
@@ -60,6 +78,10 @@ class IrcEventHandler {
     mapUser(user) {
         const connected = user.connected_since ? new Date(user.connected_since) : null;
         const idleSince = user.idle_since ? new Date(user.idle_since) : null;
+        const idle = connected && idleSince && !isNaN(connected) && !isNaN(idleSince)
+            ? Math.max(0, Math.floor((idleSince - connected) / 1000))
+            : 0;
+        const connectedSql = toSqlDate(user.connected_since);
 
         return [
             user.id || '',
@@ -74,15 +96,11 @@ class IrcEventHandler {
             user.geoip?.country_code || '',
             user.geoip?.asn || '',
             user.geoip?.asname || '',
-            user.connected_since || null,
-            user.idle_since || null,
-            connected && idleSince
-                ? Math.floor((idleSince - connected) / 1000)
-                : 0,
+            connectedSql,
+            user.idle_since ? toSqlDate(user.idle_since) : connectedSql,
+            idle,
             user.user?.modes || '',
-            user.user?.channels 
-                ? (user.user?.channels || []).map(c => c?.name ?? c).join(',')
-                : '',
+            (user.user?.channels || []).map(c => c?.name ?? c).join(','),
             user.user?.['security-groups']
                 ? Object.values(user.user['security-groups']).join(',')
                 : '',
@@ -91,263 +109,201 @@ class IrcEventHandler {
         ];
     }
 
-    enqueue(fn) {
-        return this.queue.add(fn);
-    }
-
-    /* -------------------------------------------------- */
-    /* Lancement du sync périodique                       */
-    /* -------------------------------------------------- */
-
-    startInterval() {
-        const intervalMs = config.mysql.saveInterval * 1000;
-
-        const run = () => {
-            return this.queue.add(async () => {
-                console.log('[QUEUE] unrealircd_users scheduled');
-                await this.unrealircd_channels.init();
-                await this.unrealircd_users();
-            });
-        };
-
-        // lancement immédiat
-        run();
-
-        setInterval(run, intervalMs);
-    }
-
-
-    /* -------------------------------------------------- */
-    /* Full sync users (batch SQL)                        */
-    /* -------------------------------------------------- */
-
-    async unrealircd_users() {
-        this._users.clear();
-        const users = await this.rpc.listUsers(4);
-        users.forEach(user => {
-            this._users.set(user.name, user);
+    enqueue(label, fn) {
+        return this.queue.add(fn).catch(err => {
+            logger.error(`[${label}] ${err.message}`);
         });
+    }
+
+    /* -------------------------------------------------- */
+    /* Synchro périodique                                 */
+    /* -------------------------------------------------- */
+
+    /**
+     * Lance une synchro immédiate puis toutes les saveInterval secondes.
+     * Peut être appelée plusieurs fois (reconnexion IRC, retour de MySQL) :
+     * l'ancien timer est toujours annulé, il n'y en a jamais qu'un seul.
+     */
+    startSync() {
+        clearInterval(this.syncTimer);
+        this.scheduleFullSync();
+        this.syncTimer = setInterval(() => this.scheduleFullSync(), config.mysql.saveInterval * 1000);
+    }
+
+    stopSync() {
+        clearInterval(this.syncTimer);
+        this.syncTimer = null;
+    }
+
+    scheduleFullSync() {
+        if (this.syncPending || !this.running) return; // une synchro est déjà en attente
+        this.syncPending = true;
+        this.enqueue('SYNC', async () => {
+            this.syncPending = false;
+            if (!this.running) return;
+            await this.channels.fullSync();
+            await this.syncUsers();
+        });
+    }
+
+    /**
+     * Remplace le contenu de la table users par la liste RPC, dans UNE transaction :
+     * - les utilisateurs partis pendant une coupure disparaissent ;
+     * - les lecteurs ne voient jamais la table vide ;
+     * - insertion par lots (pas de limite de 65 535 paramètres).
+     */
+    async syncUsers() {
+        const users = (await this.rpc.listUsers(4)) || [];
         this.usersCount = users.length;
-        //console.log('[SYNC] users count:', this.usersCount);
-        process.stdout.write(`\r[SYNC] users count: \x1b[33m${this.usersCount}\x1b[0m\r`);
 
-        if (!users.length) return;
+        const rows = users.map(u => this.mapUser(u));
+        const columns = USER_COLUMNS.map(c => `\`${c}\``).join(', ');
 
-        const usersTable = config.mysql.table_prefix + 'users';
-        console.log(`[SYNC] ${usersTable} START`);
+        await db.withTransaction(async (conn) => {
+            await conn.query(`DELETE FROM \`${this.usersTable}\``);
+            for (let i = 0; i < rows.length; i += BATCH_SIZE) {
+                await conn.query(
+                    `INSERT INTO \`${this.usersTable}\` (${columns}) VALUES ?`,
+                    [rows.slice(i, i + BATCH_SIZE)]
+                );
+            }
+        });
 
-        const placeholders = [];
-        const values = [];
-
-        const usersArray = Array.from(this._users.values());
-
-        for (const user of usersArray) {
-            placeholders.push('(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
-            values.push(...this.mapUser(user));
-        }
-
-        const sql = `
-            INSERT INTO ${usersTable}
-            (id_user, name, username, realname, vhost, account, reputation,
-             hostname, ip, country_code, asn, asname, connected_since,
-             idle_since, idle, modes, channels, security_groups,
-             away_reason, away_since)
-            VALUES ${placeholders.join(',')}
-            ON DUPLICATE KEY UPDATE
-                name = VALUES(name),
-                username = VALUES(username),
-                realname = VALUES(realname),
-                vhost= VALUES(vhost),
-                account= VALUES(account),
-                reputation= VALUES(reputation),
-                connected_since= VALUES(connected_since),
-                idle_since= VALUES(idle_since),
-                modes= VALUES(modes),
-                security_groups= VALUES(security_groups),
-                channels = VALUES(channels),
-                idle = VALUES(idle),
-                country_code = VALUES(country_code),
-                away_reason = VALUES(away_reason),
-                away_since = VALUES(away_since)
-        `;
-
-        await db.execute(sql, values);
-
-        const countriesTable = config.mysql.table_prefix + 'top_countries';
-        console.log(`[SYNC] ${countriesTable} START`);
-        await this.rebuildTopCountries();
+        logger.info(`[SYNC] ${this.usersCount} utilisateurs, ${this.channels.channels.size} salons`);
     }
 
     /* -------------------------------------------------- */
-    /* Recalcul top countries                             */
+    /* Événements JSON d'IRC                              */
     /* -------------------------------------------------- */
 
-    async rebuildTopCountries() {
-        await top_countries();
-    }
+    /** Ne rejette jamais : toutes les erreurs sont journalisées. */
+    sendJson(event) {
+        const raw = event?.tags?.['unrealircd.org/json-log'];
+        if (!raw || !this.running) return;
 
-
-
-    /* -------------------------------------------------- */
-    /* IRC JSON events                                    */
-    /* -------------------------------------------------- */
-
-    async sendJson(event) {
-        if (!event?.tags?.['unrealircd.org/json-log']) return;
-
-        if (this.connection_was_down && db.isOnline()) {
-            console.log('MySQL prêt, démarrage des services...');
-            this.reboot();
+        let data;
+        try {
+            data = JSON.parse(raw);
+        } catch (err) {
+            logger.debug(`JSON invalide ignoré : ${err.message}`);
             return;
         }
-
-        if (!this.isRunning) return;
-
-
-        const data = JSON.parse(event.tags['unrealircd.org/json-log']);
+        if (!data?.client) return;
 
         switch (data.event_id) {
             case 'LOCAL_CLIENT_CONNECT':
             case 'REMOTE_CLIENT_CONNECT':
-                return this.enqueue(() =>
-                    this.clientUpsert(data, true, 'connect')
-                );
+                return this.enqueue('connect', () => this.clientConnect(data));
 
             case 'LOCAL_CLIENT_DISCONNECT':
             case 'REMOTE_CLIENT_DISCONNECT':
-                return this.enqueue(() =>
-                    this.clientDelete(data)
-                );
+                return this.enqueue('disconnect', () => this.clientDisconnect(data));
 
             case 'LOCAL_NICK_CHANGE':
             case 'REMOTE_NICK_CHANGE':
-                return this.enqueue(() =>
-                    this.nickChange(data)
-                );
+                return this.enqueue('nick', () => this.nickChange(data, data.new_nick, 'Nick change'));
+
             case 'FORCED_NICK_CHANGE':
-                return this.enqueue(() =>
-                    this.forcedNickChange(data)
-                );
+                return this.enqueue('nick', () => this.nickChange(data, data.new_nick_name, 'Forced nick change'));
+
             case 'LOCAL_CLIENT_JOIN':
             case 'REMOTE_CLIENT_JOIN':
-                return this.enqueue(() =>
-                    this.clientUpsert(data, true, 'join')
-                );
+                return this.enqueue('join', () => this.clientJoin(data));
+
             case 'LOCAL_CLIENT_PART':
             case 'REMOTE_CLIENT_PART':
-                return this.enqueue(() =>
-                    this.clientUpsert(data, null, 'part')
-                );
+                return this.enqueue('part', () => this.clientLeave(data, 'has left'));
+
             case 'LOCAL_CLIENT_KICK':
             case 'REMOTE_CLIENT_KICK':
-                return this.enqueue(() =>
-                    this.clientUpsert(data, null, 'kick')
-                );
+                return this.enqueue('kick', () => this.clientLeave(data, 'was kicked from'));
+
             default:
-            //console.log(data)
+                return;
         }
     }
 
     /* -------------------------------------------------- */
-    /* Ops DB incrémentales                               */
+    /* Opérations SQL incrémentales                       */
     /* -------------------------------------------------- */
 
-    async clientUpsert(user, withTopCountries = null, target = null) {
-        if (target == 'connect') {
-            this._users.set(user.client.name, user.client)
-            this.usersCount++;
-            //console.log('[SYNC] users count:', this.usersCount);
-            logger.debug(`\x1b[32m[Connect] ${user.client.name}!${user.client.user.username}@${user.client.ip} has connected\x1b[0m on server IRC. User count: \x1b[33m${this.usersCount}\x1b[0m`);
-            process.stdout.write(`\r[SYNC] users count: \x1b[33m${this.usersCount}\x1b[0m\r`);
+    async upsertUser(client) {
+        const row = this.mapUser(client);
+
+        // Une ancienne ligne avec le même pseudo (déconnexion manquée) bloquerait la clé unique
+        if (client.id) {
+            await db.execute(
+                `DELETE FROM \`${this.usersTable}\` WHERE \`name\` = ? AND \`id_user\` <> ?`,
+                [row[1], row[0]]
+            );
         }
 
-        const usersTable = config.mysql.table_prefix + 'users';
-
-        const sql = `
-            INSERT INTO ${usersTable}
-            (id_user, name, username, realname, vhost, account, reputation,
-             hostname, ip, country_code, asn, asname, connected_since,
-             idle_since, idle, modes, channels, security_groups,
-             away_reason, away_since)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON DUPLICATE KEY UPDATE
-                name = VALUES(name),
-                channels = VALUES(channels),
-                idle = VALUES(idle),
-                country_code = VALUES(country_code)
-        `;
-
-        await db.execute(sql, this.mapUser(user.client));
-
-        if (withTopCountries)
-            await this.rebuildTopCountries();
-
-        if (target == 'join') {
-            await this.unrealircd_channels.insertChannel(user.channel);
-            logger.debug(`\x1b[33m${user.client.name}\x1b[0m has joined the \x1b[33m${user.channel.name}\x1b[0m channel (num users: \x1b[33m${user.channel.num_users}\x1b[0m)`);
-        }
-        else if (target == 'part') {
-            await this.unrealircd_channels.deleteChannel(user.channel);
-            logger.debug(`\x1b[33m${user.client.name}\x1b[0m has left the \x1b[33m${user.channel.name}\x1b[0m channel (num users: \x1b[33m${user.channel.num_users - 1}\x1b[0m)`);
-        }
-        else if (target == 'kick') {
-            await this.unrealircd_channels.deleteChannel(user.channel);
-            logger.debug(`\x1b[33m${user.client.name}\x1b[0m was kicked from the \x1b[33m${user.channel.name}\x1b[0m channel (num users: \x1b[33m${user.channel.num_users - 1}\x1b[0m)`);
-        }
-    }
-
-    async clientDelete(user) {
-        this._users.delete(user.client.name)
-        this.usersCount--;
-        //console.log('[SYNC] users count:', this.usersCount);
-        logger.debug(`\x1b[31m[Disconnect] ${user.client.name}!${user.client.user.username}@${user.client.ip} has disconnected\x1b[0m on server IRC. User count: \x1b[33m${this.usersCount}\x1b[0m`);
-        process.stdout.write(`\r[SYNC] users count: \x1b[33m${this.usersCount}\x1b[0m\r`);
-
-        const channels = user.client.user.channels;
-        for (const channel of channels) {
-            const num_users = this.unrealircd_channels.updateCountChannel(channel, 1, '-')
-            logger.debug(`   -The \x1b[33m${channel}\x1b[0m channel now has \x1b[33m${num_users}\x1b[0m users`)
-        }
-
-        const usersTable = config.mysql.table_prefix + 'users';
         await db.execute(
-            `DELETE FROM ${usersTable} WHERE id_user = ?`,
-            [user.client.id]
-        );
-
-        await this.rebuildTopCountries();
-
-
-    }
-
-    async nickChange(user) {
-
-        logger.debug(`\x1b[32m[Nick change] ${user.client.name} changes his nickname to ${user.new_nick}\x1b[0m`);
-
-        this._users.delete(user.client.name);
-        this._users.set(user.new_nick, user);
-
-        const usersTable = config.mysql.table_prefix + 'users';
-        await db.execute(
-            `UPDATE ${usersTable} SET name = ? WHERE name = ? LIMIT 1`,
-            [user.new_nick, user.client.name]
+            `INSERT INTO \`${this.usersTable}\` (${USER_COLUMNS.map(c => `\`${c}\``).join(', ')})
+             VALUES (${USER_COLUMNS.map(() => '?').join(', ')})
+             ON DUPLICATE KEY UPDATE ${LIVE_UPDATE_COLUMNS.map(c => `\`${c}\` = VALUES(\`${c}\`)`).join(', ')}`,
+            row
         );
     }
 
-    async forcedNickChange(user) {
-
-        logger.debug(`\x1b[32m[Forced nick change] ${user.client.name} changes his nickname to ${user.new_nick_name}\x1b[0m`);
-
-        this._users.delete(user.client.name);
-        this._users.set(user.new_nick_name, user);
-
-        const usersTable = config.mysql.table_prefix + 'users';
-        await db.execute(
-            `UPDATE ${usersTable} SET name = ? WHERE name = ? LIMIT 1`,
-            [user.new_nick_name, user.client.name]
-        );
+    async clientConnect(data) {
+        const c = data.client;
+        this.usersCount++;
+        logger.debug(`\x1b[32m[Connect] ${c.name}!${c.user?.username}@${c.ip} has connected\x1b[0m. User count: \x1b[33m${this.usersCount}\x1b[0m`);
+        await this.upsertUser(c);
     }
 
+    async clientDisconnect(data) {
+        const c = data.client;
+        this.usersCount = Math.max(0, this.usersCount - 1);
+        logger.debug(`\x1b[31m[Disconnect] ${c.name}!${c.user?.username}@${c.ip} has disconnected\x1b[0m. User count: \x1b[33m${this.usersCount}\x1b[0m`);
+
+        if (c.id) {
+            await db.execute(`DELETE FROM \`${this.usersTable}\` WHERE \`id_user\` = ?`, [c.id]);
+        } else {
+            await db.execute(`DELETE FROM \`${this.usersTable}\` WHERE \`name\` = ?`, [c.name]);
+        }
+
+        await this.channels.onQuit(c.user?.channels);
+    }
+
+    async clientJoin(data) {
+        await this.upsertUser(data.client);
+        if (data.channel?.name) {
+            logger.debug(`\x1b[33m${data.client.name}\x1b[0m has joined \x1b[33m${data.channel.name}\x1b[0m`);
+            await this.channels.onJoin(data.channel);
+        }
+    }
+
+    async clientLeave(data, verb) {
+        await this.upsertUser(data.client);
+        if (data.channel?.name) {
+            logger.debug(`\x1b[33m${data.client.name}\x1b[0m ${verb} \x1b[33m${data.channel.name}\x1b[0m`);
+            await this.channels.onLeave(data.channel);
+        }
+    }
+
+    async nickChange(data, newNick, label) {
+        const c = data.client;
+        if (!newNick) return;
+        logger.debug(`\x1b[32m[${label}] ${c.name} → ${newNick}\x1b[0m`);
+
+        if (c.id) {
+            await db.execute(
+                `DELETE FROM \`${this.usersTable}\` WHERE \`name\` = ? AND \`id_user\` <> ?`,
+                [newNick, c.id]
+            );
+            await db.execute(
+                `UPDATE \`${this.usersTable}\` SET \`name\` = ? WHERE \`id_user\` = ?`,
+                [newNick, c.id]
+            );
+        } else {
+            await db.execute(
+                `UPDATE \`${this.usersTable}\` SET \`name\` = ? WHERE \`name\` = ?`,
+                [newNick, c.name]
+            );
+        }
+    }
 }
 
 module.exports = IrcEventHandler;

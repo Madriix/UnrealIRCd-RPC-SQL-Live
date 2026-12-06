@@ -2,130 +2,119 @@ const config = require('./../../config');
 const IRC = require('irc-framework');
 const IrcEventHandler = require('./../rpc/IrcEventHandler.js');
 const Trivia = require('./../trivia/Trivia');
-const { createTables, truncate } = require('./../sql/tables')
+const db = require('./../sql/db');
+const { createTables } = require('./../sql/tables');
+const Logger = require('./../logger/Logger');
+const logger = new Logger();
 
 class IRCBot {
     constructor() {
-        this.config = {
-            ...config
-        };
+        this.config = { ...config };
         this.bot = null;
         this.IrcEventHandler = new IrcEventHandler();
         this.trivia = null;
     }
 
-    MyIrcMiddleware(instance) {
+    /** Middleware irc-framework : transmet les NOTICE serveur portant le tag json-log. */
+    jsonLogMiddleware() {
+        const handler = this.IrcEventHandler;
         return function (client, raw_events, parsed_events) {
-            parsed_events.use(theMiddleware);
             client.requestCap('unrealircd.org/json-log');
+            parsed_events.use((command, event, client, next) => {
+                if (event.type === 'notice' && event.from_server) {
+                    handler.sendJson(event);
+                }
+                next();
+            });
         };
-
-        async function theMiddleware(command, event, client, next) {
-            if (event.type == 'notice' && event.from_server) {
-                instance.IrcEventHandler.sendJson(event);
-            } else {
-                //console.log('[MyMiddleware]', command, event);
-            }
-            next();
-        }
     }
 
-    async connectOrReconnect() {
-        const created = await createTables();
-        const truncateTables = await truncate();
-        if (created && truncateTables) {
-            this.connect();
-        }
+    /**
+     * Démarrage : attend MySQL (en réessayant si besoin), prépare les tables,
+     * puis se connecte à IRC.
+     */
+    async start() {
+        logger.info('Attente de MySQL...');
+        await db.waitOnline();
+        await createTables({ reset: true });
+        this.connect();
     }
 
     connect() {
         this.bot = new IRC.Client();
         this.IrcEventHandler.setBot(this);
-        this.bot.use(this.MyIrcMiddleware(this));
-        this.bot.connect({
-            ...this.config.ircbot
-        });
-        this.trivia = new Trivia(this);
+        this.bot.use(this.jsonLogMiddleware());
+
+        if (config.trivia?.enable) {
+            this.trivia = new Trivia(this);
+        }
 
         this.setupEventListeners();
+        this.bot.connect({ ...this.config.ircbot });
     }
 
     setupEventListeners() {
-        if (!this.bot) return;
-
         this.bot.on('registered', this.handleRegistered.bind(this));
-        this.bot.on('close', this.handleClose.bind(this));
+        this.bot.on('close', () => logger.info('Connexion IRC fermée'));
+        this.bot.on('reconnecting', () => logger.info('Reconnexion IRC...'));
 
-        if (config.trivia.enable) {
+        if (this.trivia) {
             this.bot.on('message', this.handleMessage.bind(this));
-            if (config.trivia.welcome_message_on_join)
+            if (config.trivia.welcome_message_on_join) {
                 this.bot.on('join', this.handleJoin.bind(this));
+            }
         }
-        //this.bot.on('whois', this.handleWhois.bind(this));
-        //this.bot.on('userlist', this.handleUserlist.bind(this));
-        //this.bot.on('part', this.handlePart.bind(this));
-        //this.bot.on('raw', this.handleRaw.bind(this));
     }
 
-    async handleRegistered() {
-        console.log(`Connected to ${this.config.ircbot.host} as ${this.config.ircbot.nick}!`);
-        if (this.config?.ircbot?.oper?.login && this.config?.ircbot?.oper?.password) {
-            this.bot.raw(`OPER ${this.config.ircbot.oper.login} ${this.config.ircbot.oper.password}`);
-            this.bot.raw(`MODE ${this.config.ircbot.nick} +s ${this.config.ircbot.oper.snomasks}`);
-        }
-        for (const channel of this.config.ircbot.channels.split(',')) {
-            this.joinChannel(channel);
+    handleRegistered() {
+        const nick = this.bot.user.nick;
+        logger.info(`Connecté à ${this.config.ircbot.host} en tant que ${nick} !`);
+
+        const oper = this.config.ircbot?.oper;
+        if (oper?.login && oper?.password) {
+            this.bot.raw(`OPER ${oper.login} ${oper.password}`);
+            if (oper.snomasks) this.bot.raw(`MODE ${nick} +s ${oper.snomasks}`);
         }
 
-        this.IrcEventHandler.startInterval();
+        for (const channel of String(this.config.ircbot.channels || '').split(',')) {
+            if (channel.trim()) this.joinChannel(channel.trim());
+        }
+
+        // Synchro complète à chaque (re)connexion : les événements manqués sont rattrapés.
+        // startSync() remplace l'ancien timer, il n'y en a jamais plusieurs.
+        this.IrcEventHandler.startSync();
     }
 
-    handleClose() {
-        console.log('Connection closed');
-    }
-
-    handleRaw(event) {
-        console.log(event);
-    }
-
-    handleWhois(event) {
-        console.log('WHOIS result:', event);
+    isTriviaChannel(channel) {
+        return typeof channel === 'string'
+            && config.trivia.channel.toLowerCase() === channel.toLowerCase();
     }
 
     handleMessage(event) {
-        //console.log(`<${event.nick}@${event.target}> ${event.message}`);
-
-        if (/^#/.test(event.target) && config.trivia.enable && config.trivia.channel.toLowerCase() === event.target.toLowerCase()) {
+        if (event.type !== 'privmsg') return;
+        if (this.isTriviaChannel(event.target)) {
             this.trivia.messageHandle(event);
         }
-
     }
 
     handleJoin(event) {
-        //console.log(`${event.nick} joined ${event.channel}`);
-        if (config.trivia.enable && config.trivia.channel.toLowerCase() === event.channel.toLowerCase()) {
+        if (event.nick === this.bot.user.nick) return;
+        if (this.isTriviaChannel(event.channel)) {
             this.trivia.joinHandle(event);
         }
     }
 
-    handleUserlist(event) {
-        console.log(`Users in ${event.channel}:`, event.users.length);
-    }
-
-    handlePart(event) {
-        console.log(`${event.nick} left ${event.channel}`);
-    }
-
     joinChannel(channel) {
         if (this.bot) {
-            console.log(`Joining ${channel}`);
+            logger.info(`Entrée dans ${channel}`);
             this.bot.join(channel);
         }
     }
 
     disconnect() {
         if (this.bot) {
-            console.log('Disconnecting...');
+            logger.info('Déconnexion...');
+            this.IrcEventHandler.stopSync();
             this.bot.quit();
             this.bot = null;
         }
